@@ -18,9 +18,10 @@
 namespace {
 
 constexpr double kTwoPi = 6.283185307179586;
-constexpr int kWindowW = 1280;
-constexpr int kWindowH = 720;
+constexpr int kWindowW = 1920;
+constexpr int kWindowH = 1080;
 constexpr int kSunRadius = 34;
+double display_scale = 1;
 constexpr std::size_t kTrailMax = 150;            // trail points kept per planet
 constexpr double kTrailInterval = 1.0 / 30.0;     // seconds between trail samples
 constexpr double kMaxDt = 0.1;                    // clamp frame dt (s)
@@ -62,7 +63,10 @@ void makeStars(std::vector<Star>& stars, int w, int h) {
 
 // Filled circle as 1px horizontal bands (this SDL build has no polygon
 // primitives; SDL_RenderFillRectF gives smooth edges on GPU renderers).
-void drawFilledCircle(SDL_Renderer* ren, double cx, double cy, double r, SDL_Color c) {
+void drawFilledCircle(SDL_Renderer* ren, double cx_in, double cy_in, double r_in, SDL_Color c) {
+    double r = r_in * display_scale;
+    double cx = cx_in *0.25*(display_scale+3);
+    double cy = cy_in *0.25 * (display_scale+3);
     if (r < 0.5) return;
     SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
     const int top = static_cast<int>(std::floor(cy - r));
@@ -77,13 +81,15 @@ void drawFilledCircle(SDL_Renderer* ren, double cx, double cy, double r, SDL_Col
     }
 }
 
-void drawCircleOutline(SDL_Renderer* ren, int cx, int cy, double r, SDL_Color c) {
+void drawCircleOutline(SDL_Renderer* ren, int cx_in, int cy_in, double r, SDL_Color c) {
     const int segs = 128;
+    double cx = cx_in *0.25*(display_scale+3);
+    double cy = cy_in *0.25 * (display_scale+3);
     std::vector<SDL_FPoint> pts(segs + 1);
     for (int i = 0; i <= segs; ++i) {
         const double a = kTwoPi * i / segs;
-        pts[i].x = static_cast<float>(cx + r * std::cos(a));
-        pts[i].y = static_cast<float>(cy + r * std::sin(a));
+        pts[i].x = static_cast<float>(cx + display_scale * r * std::cos(a));
+        pts[i].y = static_cast<float>(cy + display_scale * r * std::sin(a));
     }
     SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
     SDL_RenderDrawLinesF(ren, pts.data(), segs + 1);
@@ -209,6 +215,8 @@ int main(int argc, char* argv[]) {
         int h = 0;
         SDL_GetWindowSize(window, &w, &h);
         if (w <= 0 || h <= 0) { w = kWindowW; h = kWindowH; }
+        display_scale = h / 1080.0;
+        printf("\n%lf",display_scale);
         if (w != starW || h != starH) {
             makeStars(stars, w, h);
             starW = w;
