@@ -32,7 +32,7 @@ struct Planet {
     double theta;        // current angle (rad)
     int bodyRadius;      // px
     SDL_Color color;
-    std::vector<SDL_Point> trail;  // index 0 = newest point
+    std::vector<double> trail;     // orbital angle (rad) of each sample, index 0 = newest
     double trailTimer = 0.0;
 };
 
@@ -102,15 +102,21 @@ void drawSun(SDL_Renderer* ren, int cx, int cy) {
     drawFilledCircle(ren, cx, cy, kSunRadius * 0.55, highlight);
 }
 
-void drawTrail(SDL_Renderer* ren, const Planet& p) {
+// Trail samples are angles; they are re-projected against the *current*
+// window center every frame, so a resize re-renders the trail in place
+// (any stale absolute positions from a previous size are discarded).
+void drawTrail(SDL_Renderer* ren, const Planet& p, int cx, int cy) {
     const std::size_t n = p.trail.size();
     for (std::size_t i = 0; i < n; ++i) {
         const double t = static_cast<double>(i) / static_cast<double>(n);  // 0 = newest
         const double fade = 1.0 - t;
+        const double a = p.trail[i];
+        const double px = cx + p.orbitRadius * std::cos(a);
+        const double py = cy + p.orbitRadius * std::sin(a);
         SDL_Color c = p.color;
         c.a = static_cast<Uint8>(210.0 * fade * fade);
         const double dotR = std::max(1.0, static_cast<double>(p.bodyRadius) * 0.32 * (0.4 + 0.6 * fade));
-        drawFilledCircle(ren, p.trail[i].x, p.trail[i].y, dotR, c);
+        drawFilledCircle(ren, px, py, dotR, c);
     }
 }
 
@@ -215,13 +221,11 @@ int main(int argc, char* argv[]) {
         if (!paused) {
             for (auto& p : planets) {
                 p.theta += kTwoPi * dt / p.period;
-                const int px = static_cast<int>(cx + p.orbitRadius * std::cos(p.theta));
-                const int py = static_cast<int>(cy + p.orbitRadius * std::sin(p.theta));
 
                 p.trailTimer += dt;
                 while (p.trailTimer >= kTrailInterval) {
                     p.trailTimer -= kTrailInterval;
-                    p.trail.insert(p.trail.begin(), SDL_Point{px, py});
+                    p.trail.insert(p.trail.begin(), p.theta);
                     if (p.trail.size() > kTrailMax) p.trail.pop_back();
                 }
             }
@@ -243,7 +247,7 @@ int main(int argc, char* argv[]) {
         }
 
         for (const auto& p : planets) {
-            drawTrail(ren, p);
+            drawTrail(ren, p, cx, cy);
         }
 
         drawSun(ren, cx, cy);
