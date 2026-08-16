@@ -1,7 +1,8 @@
 // solar-sim — a 2D solar system with fictional planets (SDL2)
 //
 // The sun is locked at the center of the window. Each planet orbits on a
-// fixed circle, leaving a fading motion trail behind it. Orbital periods
+// circle scaled to the window size, leaving a fading motion trail behind it.
+// Orbital periods
 // are 10/20/30/40/50 s, so the average planet completes an orbit in 30 s.
 //
 // Controls: Space = pause/resume, Esc or Q = quit.
@@ -63,10 +64,11 @@ void makeStars(std::vector<Star>& stars, int w, int h) {
 
 // Filled circle as 1px horizontal bands (this SDL build has no polygon
 // primitives; SDL_RenderFillRectF gives smooth edges on GPU renderers).
-void drawFilledCircle(SDL_Renderer* ren, double cx_in, double cy_in, double r_in, SDL_Color c) {
-    double r = r_in * display_scale;
-    double cx = cx_in *0.25*(display_scale+3);
-    double cy = cy_in *0.25 * (display_scale+3);
+void drawFilledCircle(SDL_Renderer* ren, double cx, double cy, double r_in, SDL_Color c) {
+    // Scale only the radius. The center is already in screen space; rescaling
+    // it (e.g. cx * 0.25 * (scale + 3)) shifts every circle away from the
+    // true center by an amount that grows with the window size.
+    const double r = r_in * display_scale;
     if (r < 0.5) return;
     SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
     const int top = static_cast<int>(std::floor(cy - r));
@@ -81,15 +83,14 @@ void drawFilledCircle(SDL_Renderer* ren, double cx_in, double cy_in, double r_in
     }
 }
 
-void drawCircleOutline(SDL_Renderer* ren, int cx_in, int cy_in, double r, SDL_Color c) {
+void drawCircleOutline(SDL_Renderer* ren, int cx, int cy, double r_in, SDL_Color c) {
     const int segs = 128;
-    double cx = cx_in *0.25*(display_scale+3);
-    double cy = cy_in *0.25 * (display_scale+3);
+    const double r = r_in * display_scale;  // radius scales; center does not
     std::vector<SDL_FPoint> pts(segs + 1);
     for (int i = 0; i <= segs; ++i) {
         const double a = kTwoPi * i / segs;
-        pts[i].x = static_cast<float>(cx + display_scale * r * std::cos(a));
-        pts[i].y = static_cast<float>(cy + display_scale * r * std::sin(a));
+        pts[i].x = static_cast<float>(cx + r * std::cos(a));
+        pts[i].y = static_cast<float>(cy + r * std::sin(a));
     }
     SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
     SDL_RenderDrawLinesF(ren, pts.data(), segs + 1);
@@ -117,8 +118,8 @@ void drawTrail(SDL_Renderer* ren, const Planet& p, int cx, int cy) {
         const double t = static_cast<double>(i) / static_cast<double>(n);  // 0 = newest
         const double fade = 1.0 - t;
         const double a = p.trail[i];
-        const double px = cx + p.orbitRadius * std::cos(a);
-        const double py = cy + p.orbitRadius * std::sin(a);
+        const double px = cx + p.orbitRadius * display_scale * std::cos(a);
+        const double py = cy + p.orbitRadius * display_scale * std::sin(a);
         SDL_Color c = p.color;
         c.a = static_cast<Uint8>(210.0 * fade * fade);
         const double dotR = std::max(1.0, static_cast<double>(p.bodyRadius) * 0.32 * (0.4 + 0.6 * fade));
@@ -216,7 +217,6 @@ int main(int argc, char* argv[]) {
         SDL_GetWindowSize(window, &w, &h);
         if (w <= 0 || h <= 0) { w = kWindowW; h = kWindowH; }
         display_scale = h / 1080.0;
-        printf("\n%lf",display_scale);
         if (w != starW || h != starH) {
             makeStars(stars, w, h);
             starW = w;
@@ -261,11 +261,12 @@ int main(int argc, char* argv[]) {
         drawSun(ren, cx, cy);
 
         for (const auto& p : planets) {
-            const int px = static_cast<int>(cx + p.orbitRadius * std::cos(p.theta));
-            const int py = static_cast<int>(cy + p.orbitRadius * std::sin(p.theta));
+            const double px = cx + p.orbitRadius * display_scale * std::cos(p.theta);
+            const double py = cy + p.orbitRadius * display_scale * std::sin(p.theta);
             drawFilledCircle(ren, px, py, p.bodyRadius, p.color);
             SDL_Color rim{255, 255, 255, 70};
-            drawFilledCircle(ren, px - p.bodyRadius / 4, py - p.bodyRadius / 4, p.bodyRadius * 0.35, rim);
+            const double off = (p.bodyRadius * display_scale) / 4.0;
+            drawFilledCircle(ren, px - off, py - off, p.bodyRadius * 0.35, rim);
         }
 
         SDL_RenderPresent(ren);
