@@ -27,6 +27,31 @@ return {
 | `theta`     | starting angle, radians                          |
 | `bodyRadius`| planet radius in reference px, scaled to window  |
 | `color`     | `{ r, g, b }`, each channel 0..255               |
+| `moons`     | *optional* list of moons (see below)             |
+
+### Moons (moving orbits)
+
+A planet may carry a `moons` table. Each moon rides a circle of radius
+`orbitRadius` whose *center* (the anchor) drifts around the planet, so the
+moon's orbit itself is in motion. Each moon needs `name`, `orbitRadius`,
+`period`, `bodyRadius`, `color` (as above), plus:
+
+| field          | meaning                                            |
+|----------------|----------------------------------------------------|
+| `anchorRadius` | orbit-center drift distance (default `0` = static orbit) |
+| `anchorPeriod` | seconds per drift revolution; required > 0 when `anchorRadius` > 0 |
+| `phase`        | starting moon angle, radians (default 0)           |
+| `anchorPhase`  | starting anchor angle, radians (default 0)         |
+
+```lua
+{ name = "Thalor", orbitRadius = 270, period = 40, theta = 5.2, bodyRadius = 12,
+  color = { 160, 90, 215 },
+  moons = {
+      { name = "Thalor-I", orbitRadius = 16, period = 5,
+        anchorRadius = 26, anchorPeriod = 23,
+        bodyRadius = 4, color = { 205, 175, 235 } },
+  } },
+```
 
 A different script can be passed as the first argument: `./solar-sim my_planets.lua`.
 

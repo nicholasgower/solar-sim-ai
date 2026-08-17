@@ -2,6 +2,8 @@
 //
 // The sun is locked at the center of the window. Each planet orbits on a
 // circle scaled to the window size, leaving a fading motion trail behind it.
+// Planets may carry moons: a moon rides a small circle whose center (the
+// "anchor") drifts around the planet, so the moon's orbit itself moves.
 //
 // Planet orbit information (radius, period, start angle, size, color) is
 // stored in planets.lua and interpreted by the embedded Lua interpreter at
@@ -32,6 +34,24 @@ constexpr std::size_t kTrailMax = 150;            // trail points kept per plane
 constexpr double kTrailInterval = 1.0 / 30.0;     // seconds between trail samples
 constexpr double kMaxDt = 0.1;                    // clamp frame dt (s)
 
+struct Moon {
+    std::string name;
+    double orbitRadius;   // reference px, moon -> its orbit center (scaled by window)
+    double period;        // seconds per revolution of the moon
+    double theta;         // current moon angle (rad)
+    double anchorRadius;  // reference px, orbit center -> planet (0 = static orbit)
+    double anchorPeriod;  // seconds per revolution of the orbit center
+    double anchorTheta;   // current anchor angle (rad)
+    double bodyRadius;    // reference px (scaled by window)
+    SDL_Color color;
+    struct Sample {       // one trail sample: both angles at that instant
+        double theta;
+        double anchorTheta;
+    };
+    std::vector<Sample> trail;  // index 0 = newest
+    double trailTimer = 0.0;
+};
+
 struct Planet {
     std::string name;
     double orbitRadius;  // reference px from the sun (scaled by window)
@@ -39,6 +59,7 @@ struct Planet {
     double theta;        // current angle (rad)
     double bodyRadius;   // reference px (scaled by window)
     SDL_Color color;
+    std::vector<Moon> moons;
     std::vector<double> trail;     // orbital angle (rad) of each sample, index 0 = newest
     double trailTimer = 0.0;
 };
@@ -69,8 +90,7 @@ void makeStars(std::vector<Star>& stars, int w, int h) {
 
 // Filled circle as 1px horizontal bands (this SDL build has no polygon
 // primitives; SDL_RenderFillRectF gives smooth edges on GPU renderers).
-// Reads one required numeric field from the planet table on top of the stack
-// (which must be at `tableIdx`).
+// Reads one required numeric field from the table at `tableIdx`.
 bool readNumberField(lua_State* L, int tableIdx, const char* key, double& out, std::string& err) {
     lua_getfield(L, tableIdx, key);
     if (!lua_isnumber(L, -1)) {
@@ -80,6 +100,59 @@ bool readNumberField(lua_State* L, int tableIdx, const char* key, double& out, s
     }
     out = lua_tonumber(L, -1);
     lua_pop(L, 1);
+    return true;
+}
+
+// Reads one optional numeric field from the table at `tableIdx`; a nil value
+// leaves `out` at `def` and counts as success.
+bool readOptionalNumberField(lua_State* L, int tableIdx, const char* key, double& out,
+                             double def, std::string& err) {
+    lua_getfield(L, tableIdx, key);
+    if (lua_isnil(L, -1)) {
+        out = def;
+        lua_pop(L, 1);
+        return true;
+    }
+    if (!lua_isnumber(L, -1)) {
+        err = std::string("'") + key + "' must be a number";
+        lua_pop(L, 1);
+        return false;
+    }
+    out = lua_tonumber(L, -1);
+    lua_pop(L, 1);
+    return true;
+}
+
+// Reads the required { r, g, b } color table from the table at `tableIdx`.
+bool readColor(lua_State* L, int tableIdx, SDL_Color& out, std::string& err) {
+    lua_getfield(L, tableIdx, "color");
+    if (!lua_istable(L, -1)) {
+        err = "'color' is missing or not a table";
+        lua_pop(L, 1);
+        return false;
+    }
+    Uint8 channels[3];
+    for (int k = 0; k < 3; ++k) {
+        lua_geti(L, -1, k + 1);
+        if (!lua_isnumber(L, -1)) {
+            err = "'color' needs 3 numeric channels";
+            lua_pop(L, 1);
+            return false;
+        }
+        int v = static_cast<int>(lua_tonumber(L, -1));
+        if (v < 0 || v > 255) {
+            err = "'color' channels must be in 0..255";
+            lua_pop(L, 1);
+            return false;
+        }
+        channels[k] = static_cast<Uint8>(v);
+        lua_pop(L, 1);
+    }
+    out.r = channels[0];
+    out.g = channels[1];
+    out.b = channels[2];
+    out.a = 255;
+    lua_pop(L, 1);  // pop the color table
     return true;
 }
 
@@ -136,34 +209,79 @@ std::vector<Planet> loadPlanets(const char* path, std::string& err) {
             return planets;
         }
 
-        lua_getfield(L, -1, "color");
-        if (!lua_istable(L, -1)) {
-            err = where + "'color' is missing or not a table";
+        if (!readColor(L, -1, p.color, err)) {
+            err = where + err;
             lua_close(L);
             return planets;
         }
-        Uint8 channels[3];
-        for (int k = 0; k < 3; ++k) {
-            lua_geti(L, -1, k + 1);
-            if (!lua_isnumber(L, -1)) {
-                err = where + "'color' needs 3 numeric channels";
-                lua_close(L);
-                return planets;
+
+        // Optional moon list. Each moon rides a circle of radius orbitRadius
+        // whose center (the anchor) drifts around the planet at
+        // anchorRadius / anchorPeriod — i.e. the orbit itself moves.
+        lua_getfield(L, -1, "moons");
+        if (lua_istable(L, -1)) {
+            for (lua_Integer j = 1;; ++j) {
+                lua_pushinteger(L, static_cast<lua_Integer>(j));
+                if (lua_gettable(L, -2) != LUA_TTABLE) {
+                    lua_pop(L, 1);  // stop at the end of the array part
+                    break;
+                }
+                const std::string mwhere = where + "moon #" + std::to_string(j) + ": ";
+                Moon m;
+
+                lua_getfield(L, -1, "name");
+                if (!lua_isstring(L, -1)) {
+                    err = mwhere + "'name' is missing or not a string";
+                    lua_pop(L, 1);
+                    lua_close(L);
+                    return planets;
+                }
+                m.name = lua_tostring(L, -1);
+                lua_pop(L, 1);
+
+                if (!readNumberField(L, -1, "orbitRadius", m.orbitRadius, err) ||
+                    !readNumberField(L, -1, "period", m.period, err) ||
+                    !readNumberField(L, -1, "bodyRadius", m.bodyRadius, err)) {
+                    err = mwhere + err;
+                    lua_close(L);
+                    return planets;
+                }
+                if (!readOptionalNumberField(L, -1, "anchorRadius", m.anchorRadius, 0.0, err) ||
+                    !readOptionalNumberField(L, -1, "anchorPeriod", m.anchorPeriod, 0.0, err) ||
+                    !readOptionalNumberField(L, -1, "phase", m.theta, 0.0, err) ||
+                    !readOptionalNumberField(L, -1, "anchorPhase", m.anchorTheta, 0.0, err)) {
+                    err = mwhere + err;
+                    lua_close(L);
+                    return planets;
+                }
+                if (m.orbitRadius <= 0.0 || m.period <= 0.0 || m.bodyRadius <= 0.0) {
+                    err = mwhere + "orbitRadius, period and bodyRadius must all be > 0";
+                    lua_close(L);
+                    return planets;
+                }
+                if (m.anchorRadius < 0.0) {
+                    err = mwhere + "'anchorRadius' must be >= 0";
+                    lua_close(L);
+                    return planets;
+                }
+                if (m.anchorRadius > 0.0 && m.anchorPeriod <= 0.0) {
+                    err = mwhere + "'anchorPeriod' must be > 0 when 'anchorRadius' > 0";
+                    lua_close(L);
+                    return planets;
+                }
+                if (!readColor(L, -1, m.color, err)) {
+                    err = mwhere + err;
+                    lua_close(L);
+                    return planets;
+                }
+
+                lua_pop(L, 1);  // pop the moon table
+                p.moons.push_back(m);
             }
-            int v = static_cast<int>(lua_tonumber(L, -1));
-            if (v < 0 || v > 255) {
-                err = where + "'color' channels must be in 0..255";
-                lua_close(L);
-                return planets;
-            }
-            channels[k] = static_cast<Uint8>(v);
-            lua_pop(L, 1);
+            lua_pop(L, 1);  // pop the moons table
+        } else {
+            lua_pop(L, 1);  // pop the nil
         }
-        p.color.r = channels[0];
-        p.color.g = channels[1];
-        p.color.b = channels[2];
-        p.color.a = 255;
-        lua_pop(L, 1);  // pop the color table
 
         lua_pop(L, 1);  // pop the planet table
         planets.push_back(p);
@@ -239,6 +357,34 @@ void drawTrail(SDL_Renderer* ren, const Planet& p, int cx, int cy) {
     }
 }
 
+// Screen offset of a moon from its parent planet's position: the anchor
+// (orbit center) position plus the moon's position on its circle.
+void moonOffset(const Moon& m, double& ox, double& oy) {
+    const double ax = m.anchorRadius * display_scale * std::cos(m.anchorTheta);
+    const double ay = m.anchorRadius * display_scale * std::sin(m.anchorTheta);
+    ox = ax + m.orbitRadius * display_scale * std::cos(m.theta);
+    oy = ay + m.orbitRadius * display_scale * std::sin(m.theta);
+}
+
+// Moon trail, planet-relative: each sample stores the moon angle *and* the
+// anchor angle at that instant, so the drifting orbit is re-projected
+// correctly (and survives resizes/zoom).
+void drawMoonTrail(SDL_Renderer* ren, const Moon& m, double px, double py) {
+    const std::size_t n = m.trail.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const double fade = 1.0 - static_cast<double>(i) / static_cast<double>(n);
+        const Moon::Sample s = m.trail[i];
+        const double ax = m.anchorRadius * display_scale * std::cos(s.anchorTheta);
+        const double ay = m.anchorRadius * display_scale * std::sin(s.anchorTheta);
+        const double mx = px + ax + m.orbitRadius * display_scale * std::cos(s.theta);
+        const double my = py + ay + m.orbitRadius * display_scale * std::sin(s.theta);
+        SDL_Color c = m.color;
+        c.a = static_cast<Uint8>(190.0 * fade * fade);
+        const double dotR = std::max(1.0, m.bodyRadius * 0.32 * (0.4 + 0.6 * fade));
+        drawFilledCircle(ren, mx, my, dotR, c);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -285,6 +431,10 @@ int main(int argc, char* argv[]) {
     for (const auto& p : planets) {
         avgPeriod += p.period;
         SDL_Log("  %-9s orbit %5.0f px  period %5.1f s", p.name.c_str(), p.orbitRadius, p.period);
+        for (const auto& m : p.moons) {
+            SDL_Log("      %s  orbit %4.0f px  period %4.1f s  anchor %4.0f px / %4.1f s",
+                    m.name.c_str(), m.orbitRadius, m.period, m.anchorRadius, m.anchorPeriod);
+        }
     }
     avgPeriod /= static_cast<double>(planets.size());
     SDL_Log("Solar-sim running: %zu planets from %s, average orbital period %.1f s",
@@ -360,6 +510,20 @@ int main(int argc, char* argv[]) {
                     p.trail.insert(p.trail.begin(), p.theta);
                     if (p.trail.size() > kTrailMax) p.trail.pop_back();
                 }
+
+                for (auto& m : p.moons) {
+                    m.theta += kTwoPi * dt / m.period;
+                    if (m.anchorRadius > 0.0) {
+                        m.anchorTheta += kTwoPi * dt / m.anchorPeriod;  // the orbit itself moves
+                    }
+
+                    m.trailTimer += dt;
+                    while (m.trailTimer >= kTrailInterval) {
+                        m.trailTimer -= kTrailInterval;
+                        m.trail.insert(m.trail.begin(), Moon::Sample{m.theta, m.anchorTheta});
+                        if (m.trail.size() > kTrailMax) m.trail.pop_back();
+                    }
+                }
             }
         }
 
@@ -374,6 +538,7 @@ int main(int argc, char* argv[]) {
         }
 
         const SDL_Color orbit{70, 85, 120, 70};
+        const SDL_Color moonOrbit{110, 130, 175, 90};
         for (const auto& p : planets) {
             drawCircleOutline(ren, cx, cy, p.orbitRadius, orbit);
         }
@@ -391,6 +556,21 @@ int main(int argc, char* argv[]) {
             SDL_Color rim{255, 255, 255, 70};
             const double off = (p.bodyRadius * display_scale) / 4.0;
             drawFilledCircle(ren, px - off, py - off, p.bodyRadius * 0.35, rim);
+
+            for (const auto& m : p.moons) {
+                // The orbit itself moves: draw its guide circle at the
+                // anchor's current position, then the moon's trail and body.
+                const double ax = px + m.anchorRadius * display_scale * std::cos(m.anchorTheta);
+                const double ay = py + m.anchorRadius * display_scale * std::sin(m.anchorTheta);
+                drawCircleOutline(ren, static_cast<int>(ax), static_cast<int>(ay), m.orbitRadius, moonOrbit);
+
+                drawMoonTrail(ren, m, px, py);
+
+                double ox = 0.0;
+                double oy = 0.0;
+                moonOffset(m, ox, oy);
+                drawFilledCircle(ren, px + ox, py + oy, m.bodyRadius, m.color);
+            }
         }
 
         SDL_RenderPresent(ren);
