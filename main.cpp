@@ -2,18 +2,23 @@
 //
 // The sun is locked at the center of the window. Each planet orbits on a
 // circle scaled to the window size, leaving a fading motion trail behind it.
-// Orbital periods
-// are 10/20/30/40/50 s, so the average planet completes an orbit in 30 s.
 //
-// Controls: Space = pause/resume, Esc or Q = quit.
+// Planet orbit information (radius, period, start angle, size, color) is
+// stored in planets.lua and interpreted by the embedded Lua interpreter at
+// startup; an alternative script may be passed as the first CLI argument.
+//
+// Controls: Space = pause/resume, mouse wheel = zoom, Esc or Q = quit.
 
 #include <SDL2/SDL.h>
+
+#include <lua.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -28,11 +33,11 @@ constexpr double kTrailInterval = 1.0 / 30.0;     // seconds between trail sampl
 constexpr double kMaxDt = 0.1;                    // clamp frame dt (s)
 
 struct Planet {
-    const char* name;
-    double orbitRadius;  // px from the sun
+    std::string name;
+    double orbitRadius;  // reference px from the sun (scaled by window)
     double period;       // seconds per revolution
     double theta;        // current angle (rad)
-    int bodyRadius;      // px
+    double bodyRadius;   // reference px (scaled by window)
     SDL_Color color;
     std::vector<double> trail;     // orbital angle (rad) of each sample, index 0 = newest
     double trailTimer = 0.0;
@@ -64,6 +69,113 @@ void makeStars(std::vector<Star>& stars, int w, int h) {
 
 // Filled circle as 1px horizontal bands (this SDL build has no polygon
 // primitives; SDL_RenderFillRectF gives smooth edges on GPU renderers).
+// Reads one required numeric field from the planet table on top of the stack
+// (which must be at `tableIdx`).
+bool readNumberField(lua_State* L, int tableIdx, const char* key, double& out, std::string& err) {
+    lua_getfield(L, tableIdx, key);
+    if (!lua_isnumber(L, -1)) {
+        err = std::string("'") + key + "' is missing or not a number";
+        lua_pop(L, 1);
+        return false;
+    }
+    out = lua_tonumber(L, -1);
+    lua_pop(L, 1);
+    return true;
+}
+
+// Runs the Lua script (which must return the planet table) and parses it.
+// On success returns the planets; on failure returns an empty vector and
+// fills `err` with a human-readable message.
+std::vector<Planet> loadPlanets(const char* path, std::string& err) {
+    std::vector<Planet> planets;
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+
+    int status = luaL_loadfile(L, path);
+    if (status == LUA_OK) status = lua_pcall(L, 0, 1, 0);  // run it, keep 1 result
+    if (status != LUA_OK) {
+        err = std::string("Lua error in '") + path + "': " + lua_tostring(L, -1);
+        lua_close(L);
+        return planets;
+    }
+    if (!lua_istable(L, -1)) {
+        err = std::string("'") + path + "' must return a table of planets";
+        lua_close(L);
+        return planets;
+    }
+
+    for (lua_Integer i = 1;; ++i) {
+        lua_pushinteger(L, static_cast<lua_Integer>(i));
+        if (lua_gettable(L, -2) != LUA_TTABLE) {
+            lua_pop(L, 1);  // stop at the end of the array part
+            break;
+        }
+        const std::string where = "planet #" + std::to_string(i) + ": ";
+        Planet p;
+
+        lua_getfield(L, -1, "name");
+        if (!lua_isstring(L, -1)) {
+            err = where + "'name' is missing or not a string";
+            lua_close(L);
+            return planets;
+        }
+        p.name = lua_tostring(L, -1);
+        lua_pop(L, 1);
+
+        if (!readNumberField(L, -1, "orbitRadius", p.orbitRadius, err) ||
+            !readNumberField(L, -1, "period", p.period, err) ||
+            !readNumberField(L, -1, "theta", p.theta, err) ||
+            !readNumberField(L, -1, "bodyRadius", p.bodyRadius, err)) {
+            err = where + err;
+            lua_close(L);
+            return planets;
+        }
+        if (p.orbitRadius <= 0.0 || p.period <= 0.0 || p.bodyRadius <= 0.0) {
+            err = where + "orbitRadius, period and bodyRadius must all be > 0";
+            lua_close(L);
+            return planets;
+        }
+
+        lua_getfield(L, -1, "color");
+        if (!lua_istable(L, -1)) {
+            err = where + "'color' is missing or not a table";
+            lua_close(L);
+            return planets;
+        }
+        Uint8 channels[3];
+        for (int k = 0; k < 3; ++k) {
+            lua_geti(L, -1, k + 1);
+            if (!lua_isnumber(L, -1)) {
+                err = where + "'color' needs 3 numeric channels";
+                lua_close(L);
+                return planets;
+            }
+            int v = static_cast<int>(lua_tonumber(L, -1));
+            if (v < 0 || v > 255) {
+                err = where + "'color' channels must be in 0..255";
+                lua_close(L);
+                return planets;
+            }
+            channels[k] = static_cast<Uint8>(v);
+            lua_pop(L, 1);
+        }
+        p.color.r = channels[0];
+        p.color.g = channels[1];
+        p.color.b = channels[2];
+        p.color.a = 255;
+        lua_pop(L, 1);  // pop the color table
+
+        lua_pop(L, 1);  // pop the planet table
+        planets.push_back(p);
+    }
+
+    if (planets.empty()) {
+        err = "no planets found in '" + std::string(path) + "'";
+    }
+    lua_close(L);
+    return planets;
+}
+
 void drawFilledCircle(SDL_Renderer* ren, double cx, double cy, double r_in, SDL_Color c) {
     // Scale only the radius. The center is already in screen space; rescaling
     // it (e.g. cx * 0.25 * (scale + 3)) shifts every circle away from the
@@ -130,9 +242,6 @@ void drawTrail(SDL_Renderer* ren, const Planet& p, int cx, int cy) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
-
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         SDL_Log("SDL_Init failed: %s", SDL_GetError());
         return 1;
@@ -158,20 +267,28 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Periods 10/20/30/40/50 s -> average orbital period is exactly 30 s.
-    std::vector<Planet> planets = {
-        {"Vexis",    90.0, 10.0, 0.6,  7, {232, 140,  60, 255}, {}, 0.0},
-        {"Korvax",  150.0, 20.0, 2.2, 10, { 80, 140, 235, 255}, {}, 0.0},
-        {"Lumina",  210.0, 30.0, 4.0,  9, {240, 215, 120, 255}, {}, 0.0},
-        {"Thalor",  270.0, 40.0, 5.2, 12, {160,  90, 215, 255}, {}, 0.0},
-        {"Zephyria", 330.0, 50.0, 1.2, 11, { 90, 195, 165, 255}, {}, 0.0},
-    };
+    // Planet orbit data comes from planets.lua (Lua-interpreted at startup).
+    const char* planetsPath = "planets.lua";
+    if (argc > 1) planetsPath = argv[1];
+    std::string loadErr;
+    std::vector<Planet> planets = loadPlanets(planetsPath, loadErr);
+    if (planets.empty()) {
+        if (loadErr.empty()) loadErr = "no planets defined";
+        SDL_Log("Failed to load planet data: %s", loadErr.c_str());
+        SDL_DestroyRenderer(ren);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
 
     double avgPeriod = 0.0;
-    for (const auto& p : planets) avgPeriod += p.period;
+    for (const auto& p : planets) {
+        avgPeriod += p.period;
+        SDL_Log("  %-9s orbit %5.0f px  period %5.1f s", p.name.c_str(), p.orbitRadius, p.period);
+    }
     avgPeriod /= static_cast<double>(planets.size());
-    SDL_Log("Solar-sim running: %zu planets, average orbital period %.1f s",
-            planets.size(), avgPeriod);
+    SDL_Log("Solar-sim running: %zu planets from %s, average orbital period %.1f s",
+            planets.size(), planetsPath, avgPeriod);
 
     std::vector<Star> stars;
     int starW = 0;
@@ -179,6 +296,7 @@ int main(int argc, char* argv[]) {
 
     bool running = true;
     bool paused = false;
+    double zoom = 1.0;  // mouse-wheel zoom, multiplied into display_scale
     auto last = std::chrono::steady_clock::now();
 
     while (running) {
@@ -201,6 +319,12 @@ int main(int argc, char* argv[]) {
                         starW = 0;  // force starfield regeneration
                     }
                     break;
+                case SDL_MOUSEWHEEL:
+                    // Scroll wheel zooms the whole scene in/out (multiplicative).
+                    if (e.wheel.y > 0) zoom *= 1.15;
+                    else if (e.wheel.y < 0) zoom /= 1.15;
+                    zoom = std::clamp(zoom, 0.25, 4.0);
+                    break;
                 default:
                     break;
             }
@@ -216,7 +340,7 @@ int main(int argc, char* argv[]) {
         int h = 0;
         SDL_GetWindowSize(window, &w, &h);
         if (w <= 0 || h <= 0) { w = kWindowW; h = kWindowH; }
-        display_scale = h / 1080.0;
+        display_scale = (h / 1080.0) * zoom;
         if (w != starW || h != starH) {
             makeStars(stars, w, h);
             starW = w;
