@@ -53,21 +53,55 @@ moon's orbit itself is in motion. Each moon needs `name`, `orbitRadius`,
   } },
 ```
 
-A different script can be passed as the first argument: `./solar-sim my_planets.lua`.
+A different script can be passed as the first argument: `./build/solar-sim my_planets.lua`.
 
 ## Build & run
 
 Requires g++, SDL2 and Lua development packages (`libsdl2-dev`, `liblua5.4-dev`).
 
 ```sh
-make
-./solar-sim
-# or: make run
+make          # builds build/solar-sim and copies planets.lua into build/
+make run      # or: ./build/solar-sim
 ```
 
-## Controls
+## Input configuration
 
-- Space — pause / resume
-- Mouse wheel — zoom the scene (clamped to 0.25×–4×)
-- Esc or Q — quit
+All input bindings are defined in `config.ini` in the directory of the
+executable (with this Makefile: `build/config.ini`). If the file is missing,
+it is created there on first run with the default bindings:
+
+| Action | Default binding |
+|--------|-----------------|
+| Pause / resume | `space` |
+| Quit | `escape`, `q` |
+| Zoom in | `wheel_up` |
+| Zoom out | `wheel_down` |
+
+`config.ini` format (INI):
+
+```ini
+[binds]
+pause = space
+quit  = escape q
+
+[mouse]
+zoom_in  = wheel_up
+zoom_out = wheel_down
+
+[zoom]
+step = 1.15
+min  = 0.25
+max  = 4.0
+```
+
+- Key names are SDL key names, case-insensitive (`a`–`z`, `0`–`9`, `space`,
+  `enter`, `escape`, `tab`, `lshift`, `lctrl`, `lalt`, `f1`–`f12`,
+  `left`/`right`/`up`/`down`, ...).
+- Mouse names: `left`, `middle`, `right`, `wheel_up`, `wheel_down`,
+  `wheel_left`, `wheel_right`.
+- Each binding may list several values, separated by spaces or commas — any of
+  them triggers the action.
+- `step` is the zoom factor applied per step; `min`/`max` clamp the total zoom.
+- Unknown keys/actions or malformed entries are reported in the log and the
+  built-in default for that entry is used.
 

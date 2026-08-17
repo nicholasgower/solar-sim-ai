@@ -9,19 +9,35 @@
 // stored in planets.lua and interpreted by the embedded Lua interpreter at
 // startup; an alternative script may be passed as the first CLI argument.
 //
-// Controls: Space = pause/resume, mouse wheel = zoom, Esc or Q = quit.
+// All input bindings (pause/quit keys, zoom wheel/buttons, zoom parameters)
+// are configurable via config.ini next to the executable; a default file is
+// created there on first run.
 
 #include <SDL2/SDL.h>
 
 #include <lua.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <stdexcept>
 #include <random>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>  // GetModuleFileNameA (locate the executable)
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>  // _NSGetExecutablePath (locate the executable)
+#else
+#include <unistd.h>  // readlink("/proc/self/exe") (locate the executable)
+#endif
 
 namespace {
 
@@ -385,6 +401,368 @@ void drawMoonTrail(SDL_Renderer* ren, const Moon& m, double px, double py) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Input configuration (config.ini)
+//
+// All input bindings live in config.ini in the directory of the executable.
+// If the file is missing, it is created there with the default bindings that
+// the app used to hardcode (pause: space, quit: escape/q, zoom: wheel).
+// Unknown or invalid entries are reported on the log and fall back to the
+// built-in defaults for that entry.
+// ---------------------------------------------------------------------------
+
+enum class MouseAction {
+    None,
+    WheelUp,
+    WheelDown,
+    WheelLeft,
+    WheelRight,
+    ButtonLeft,
+    ButtonMiddle,
+    ButtonRight,
+};
+
+struct InputConfig {
+    // Built-in defaults (the bindings the app used before config.ini
+    // existed); config.ini overrides them entry by entry.
+    std::vector<SDL_Scancode> pauseKeys = {SDL_SCANCODE_SPACE};
+    std::vector<SDL_Scancode> quitKeys = {SDL_SCANCODE_ESCAPE, SDL_SCANCODE_Q};
+    std::vector<MouseAction> zoomIn = {MouseAction::WheelUp};
+    std::vector<MouseAction> zoomOut = {MouseAction::WheelDown};
+    double zoomStep = 1.15;  // zoom factor per step
+    double zoomMin = 0.25;   // minimum zoom (25%)
+    double zoomMax = 4.0;    // maximum zoom (400%)
+};
+
+// Contents of the default file: the bindings the app used before config.ini
+// existed.
+const char* kDefaultConfigText = R"ini(
+; solar-sim input configuration (auto-generated defaults).
+;
+; Key names use SDL names (case-insensitive): a-z, 0-9, space, enter, tab,
+; escape, backspace, lshift, lctrl, lalt, f1-f12, left, right, up, down, ...
+; Mouse names: left, middle, right, wheel_up, wheel_down, wheel_left,
+; wheel_right. A line may hold several values, separated by spaces or commas.
+; Lines starting with ';' or '#' are comments.
+
+[binds]
+pause = space
+quit  = escape q
+
+[mouse]
+zoom_in  = wheel_up
+zoom_out = wheel_down
+
+[zoom]
+step = 1.15
+min  = 0.25
+max  = 4.0
+)ini";
+
+std::string trimStr(const std::string& s) {
+    static const char* kWs = " \t\r\n";
+    const std::size_t b = s.find_first_not_of(kWs);
+    if (b == std::string::npos) return "";
+    const std::size_t e = s.find_last_not_of(kWs);
+    return s.substr(b, e - b + 1);
+}
+
+// Splits a config value into individual names (spaces / tabs / commas).
+std::vector<std::string> splitValues(const std::string& raw) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : raw) {
+        if (c == ' ' || c == '\t' || c == ',') {
+            if (!cur.empty()) {
+                out.push_back(cur);
+                cur.clear();
+            }
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+using IniSection = std::map<std::string, std::string>;
+using IniFile = std::map<std::string, IniSection>;
+
+// Minimal INI parser: [section] headers, key = value pairs, and full-line
+// comments starting with ';' or '#'.
+bool parseIniText(const std::string& text, IniFile& out, std::string& err) {
+    std::istringstream in(text);
+    std::string line;
+    std::string section;
+    std::size_t lineNo = 0;
+    while (std::getline(in, line)) {
+        ++lineNo;
+        const std::string t = trimStr(line);
+        if (t.empty() || t.front() == ';' || t.front() == '#') continue;
+        if (t.front() == '[') {
+            const std::size_t close = t.find(']');
+            if (close == std::string::npos) {
+                err = "line " + std::to_string(lineNo) + ": malformed section header";
+                return false;
+            }
+            section = trimStr(t.substr(1, close - 1));
+            if (section.empty()) {
+                err = "line " + std::to_string(lineNo) + ": empty section name";
+                return false;
+            }
+            continue;
+        }
+        const std::size_t eq = t.find('=');
+        if (eq == std::string::npos) {
+            err = "line " + std::to_string(lineNo) + ": expected 'key = value'";
+            return false;
+        }
+        const std::string key = trimStr(t.substr(0, eq));
+        if (key.empty()) {
+            err = "line " + std::to_string(lineNo) + ": empty key";
+            return false;
+        }
+        out[section][key] = trimStr(t.substr(eq + 1));
+    }
+    return true;
+}
+
+bool readFileText(const std::string& path, std::string& text, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        err = "cannot open file";
+        return false;
+    }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    if (f.bad()) {
+        err = "read error";
+        return false;
+    }
+    text = ss.str();
+    return true;
+}
+
+// "space", "escape", "f8", ... -> SDL scancode. A few common aliases are
+// accepted; SDL_GetScancodeFromName is itself case-insensitive.
+bool parseKeyName(const std::string& raw, SDL_Scancode& out) {
+    std::string name;
+    for (char c : raw) name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (name == "esc") name = "escape";
+    else if (name == "return") name = "enter";
+    else if (name == "delete") name = "backspace";
+    out = SDL_GetScancodeFromName(name.c_str());
+    return out != SDL_SCANCODE_UNKNOWN;
+}
+
+// "wheel_up", "left", ... -> MouseAction.
+bool parseMouseAction(const std::string& raw, MouseAction& out) {
+    std::string name;
+    for (char c : raw) name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (name == "wheel_up") { out = MouseAction::WheelUp; return true; }
+    if (name == "wheel_down") { out = MouseAction::WheelDown; return true; }
+    if (name == "wheel_left") { out = MouseAction::WheelLeft; return true; }
+    if (name == "wheel_right") { out = MouseAction::WheelRight; return true; }
+    if (name == "left") { out = MouseAction::ButtonLeft; return true; }
+    if (name == "middle") { out = MouseAction::ButtonMiddle; return true; }
+    if (name == "right") { out = MouseAction::ButtonRight; return true; }
+    return false;
+}
+
+const char* actionName(MouseAction a) {
+    switch (a) {
+    case MouseAction::WheelUp: return "wheel_up";
+    case MouseAction::WheelDown: return "wheel_down";
+    case MouseAction::WheelLeft: return "wheel_left";
+    case MouseAction::WheelRight: return "wheel_right";
+    case MouseAction::ButtonLeft: return "left";
+    case MouseAction::ButtonMiddle: return "middle";
+    case MouseAction::ButtonRight: return "right";
+    default: return "?";
+    }
+}
+
+std::string fmtNum(double v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%g", v);
+    return buf;
+}
+
+// Human-readable name of a scancode for the log summary.
+std::string scancodeName(SDL_Scancode sc) {
+    const char* n = SDL_GetKeyName(SDL_GetKeyFromScancode(sc));
+    if (n == nullptr || n[0] == '\0') {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "key%u", static_cast<unsigned>(sc));
+        return buf;
+    }
+    return n;
+}
+
+std::string describeInputConfig(const InputConfig& cfg) {
+    std::string pause, quit, zin, zout;
+    for (std::size_t i = 0; i < cfg.pauseKeys.size(); ++i) {
+        if (i) pause += ", ";
+        pause += scancodeName(cfg.pauseKeys[i]);
+    }
+    for (std::size_t i = 0; i < cfg.quitKeys.size(); ++i) {
+        if (i) quit += ", ";
+        quit += scancodeName(cfg.quitKeys[i]);
+    }
+    for (std::size_t i = 0; i < cfg.zoomIn.size(); ++i) {
+        if (i) zin += ", ";
+        zin += actionName(cfg.zoomIn[i]);
+    }
+    for (std::size_t i = 0; i < cfg.zoomOut.size(); ++i) {
+        if (i) zout += ", ";
+        zout += actionName(cfg.zoomOut[i]);
+    }
+    return "pause: " + pause +
+           "  quit: " + quit +
+           "  zoom in: " + zin +
+           "  zoom out: " + zout +
+           "  (step " + fmtNum(cfg.zoomStep) + ", range " +
+           fmtNum(cfg.zoomMin) + "x-" + fmtNum(cfg.zoomMax) + "x)";
+}
+
+// Directory containing the executable (via /proc/self/exe on Linux).
+std::string executableDir() {
+    std::string exePath;
+#if defined(_WIN32)
+    char buf[4096];
+    const DWORD n = GetModuleFileNameA(nullptr, buf, sizeof(buf));
+    if (n > 0 && n < sizeof(buf)) exePath = buf;
+#elif defined(__APPLE__)
+    char buf[4096];
+    uint32_t size = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &size) == 0) exePath = buf;
+#else
+    char buf[4096];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        exePath = buf;
+    }
+#endif
+    const std::size_t slash = exePath.find_last_of("/\\");
+    return (slash != std::string::npos && slash > 0) ? exePath.substr(0, slash) : ".";
+}
+
+// Creates config.ini next to the executable with the default bindings if it
+// does not exist there.
+void ensureDefaultConfig(const std::string& path) {
+    std::ifstream existing(path);
+    if (existing.good()) return;
+    std::ofstream f(path);
+    if (!f) {
+        SDL_Log("Failed: cannot write default config to %s", path.c_str());
+        return;
+    }
+    f << kDefaultConfigText;
+    SDL_Log("Created default input config: %s", path.c_str());
+}
+
+bool readKeyBindings(const IniFile& ini, const char* section, const char* key,
+                     std::vector<SDL_Scancode>& dst) {
+    const auto sit = ini.find(section);
+    if (sit == ini.end()) return false;
+    const auto it = sit->second.find(key);
+    if (it == sit->second.end()) return false;
+
+    std::vector<SDL_Scancode> parsed;
+    for (const auto& raw : splitValues(it->second)) {
+        SDL_Scancode sc;
+        if (parseKeyName(raw, sc)) {
+            parsed.push_back(sc);
+        } else {
+            SDL_Log("config warning: unknown key '%s' in [%s] %s (ignored)",
+                    raw.c_str(), section, key);
+        }
+    }
+    if (parsed.empty()) {
+        SDL_Log("config warning: [%s] %s has no valid keys, keeping default", section, key);
+        return false;
+    }
+    dst = parsed;
+    return true;
+}
+
+bool readMouseBindings(const IniFile& ini, const char* section, const char* key,
+                       std::vector<MouseAction>& dst) {
+    const auto sit = ini.find(section);
+    if (sit == ini.end()) return false;
+    const auto it = sit->second.find(key);
+    if (it == sit->second.end()) return false;
+
+    std::vector<MouseAction> parsed;
+    for (const auto& raw : splitValues(it->second)) {
+        MouseAction a;
+        if (parseMouseAction(raw, a)) {
+            parsed.push_back(a);
+        } else {
+            SDL_Log("config warning: unknown mouse action '%s' in [%s] %s (ignored)",
+                    raw.c_str(), section, key);
+        }
+    }
+    if (parsed.empty()) {
+        SDL_Log("config warning: [%s] %s has no valid actions, keeping default", section, key);
+        return false;
+    }
+    dst = parsed;
+    return true;
+}
+
+bool readZoomValue(const IniFile& ini, const char* key, double& dst, double lo, double hi) {
+    const auto sit = ini.find("zoom");
+    if (sit == ini.end()) return false;
+    const auto it = sit->second.find(key);
+    if (it == sit->second.end()) return false;
+    const std::string& raw = it->second;
+    std::size_t pos = 0;
+    try {
+        const double v = std::stod(raw, &pos);
+        if (pos != raw.size() || v < lo || v > hi) throw std::out_of_range("out of range");
+        dst = v;
+        return true;
+    } catch (const std::exception&) {
+        SDL_Log("config warning: [zoom] %s = '%s' is invalid (expected a number in %s..%s), "
+                "keeping default", key, raw.c_str(), fmtNum(lo).c_str(), fmtNum(hi).c_str());
+        return false;
+    }
+}
+
+void applyInputConfig(const IniFile& ini, InputConfig& cfg) {
+    readKeyBindings(ini, "binds", "pause", cfg.pauseKeys);
+    readKeyBindings(ini, "binds", "quit", cfg.quitKeys);
+    readMouseBindings(ini, "mouse", "zoom_in", cfg.zoomIn);
+    readMouseBindings(ini, "mouse", "zoom_out", cfg.zoomOut);
+    readZoomValue(ini, "step", cfg.zoomStep, 0.5, 10.0);
+    readZoomValue(ini, "min", cfg.zoomMin, 0.05, 10.0);
+    readZoomValue(ini, "max", cfg.zoomMax, 0.05, 100.0);
+    if (cfg.zoomMin > cfg.zoomMax) {
+        SDL_Log("config warning: [zoom] min > max, resetting both to defaults");
+        cfg.zoomMin = 0.25;
+        cfg.zoomMax = 4.0;
+    }
+}
+
+bool hasKey(const std::vector<SDL_Scancode>& keys, SDL_Scancode sc) {
+    return std::find(keys.begin(), keys.end(), sc) != keys.end();
+}
+
+bool hasAction(const std::vector<MouseAction>& actions, MouseAction a) {
+    return std::find(actions.begin(), actions.end(), a) != actions.end();
+}
+
+MouseAction buttonToAction(Uint8 button) {
+    switch (button) {
+    case SDL_BUTTON_LEFT: return MouseAction::ButtonLeft;
+    case SDL_BUTTON_MIDDLE: return MouseAction::ButtonMiddle;
+    case SDL_BUTTON_RIGHT: return MouseAction::ButtonRight;
+    default: return MouseAction::None;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -440,13 +818,31 @@ int main(int argc, char* argv[]) {
     SDL_Log("Solar-sim running: %zu planets from %s, average orbital period %.1f s",
             planets.size(), planetsPath, avgPeriod);
 
+    // Input configuration: config.ini in the directory of the executable.
+    // Created there with the default bindings if missing.
+    const std::string configPath = executableDir() + "/config.ini";
+    ensureDefaultConfig(configPath);
+
+    InputConfig input;  // built-in defaults, overridden by config.ini
+    std::string cfgErr;
+    std::string cfgText;
+    IniFile ini;
+    if (!readFileText(configPath, cfgText, cfgErr) ||
+        !parseIniText(cfgText, ini, cfgErr)) {
+        SDL_Log("config error in %s: %s (using built-in defaults)",
+                configPath.c_str(), cfgErr.c_str());
+    } else {
+        applyInputConfig(ini, input);
+    }
+    SDL_Log("Input config (%s): %s", configPath.c_str(), describeInputConfig(input).c_str());
+
     std::vector<Star> stars;
     int starW = 0;
     int starH = 0;
 
     bool running = true;
     bool paused = false;
-    double zoom = 1.0;  // mouse-wheel zoom, multiplied into display_scale
+    double zoom = 1.0;  // zoom factor (see config.ini [zoom]), multiplied into display_scale
     auto last = std::chrono::steady_clock::now();
 
     while (running) {
@@ -457,11 +853,15 @@ int main(int argc, char* argv[]) {
                     running = false;
                     break;
                 case SDL_KEYDOWN:
-                    if (e.key.keysym.sym == SDLK_ESCAPE || e.key.keysym.sym == SDLK_q) {
-                        running = false;
-                    } else if (e.key.keysym.sym == SDLK_SPACE) {
-                        paused = !paused;
-                        SDL_Log(paused ? "Paused" : "Resumed");
+                    if (e.key.repeat == 0) {
+                        // Bindings come from config.ini ([binds] pause / quit).
+                        const SDL_Scancode sc = e.key.keysym.scancode;
+                        if (hasKey(input.quitKeys, sc)) {
+                            running = false;
+                        } else if (hasKey(input.pauseKeys, sc)) {
+                            paused = !paused;
+                            SDL_Log(paused ? "Paused" : "Resumed");
+                        }
                     }
                     break;
                 case SDL_WINDOWEVENT:
@@ -469,12 +869,32 @@ int main(int argc, char* argv[]) {
                         starW = 0;  // force starfield regeneration
                     }
                     break;
-                case SDL_MOUSEWHEEL:
-                    // Scroll wheel zooms the whole scene in/out (multiplicative).
-                    if (e.wheel.y > 0) zoom *= 1.15;
-                    else if (e.wheel.y < 0) zoom /= 1.15;
-                    zoom = std::clamp(zoom, 0.25, 4.0);
+                case SDL_MOUSEWHEEL: {
+                    // The wheel direction is mapped to an action name and
+                    // checked against the [mouse] zoom_in / zoom_out bindings.
+                    const MouseAction act =
+                        (e.wheel.y > 0) ? MouseAction::WheelUp
+                        : (e.wheel.y < 0) ? MouseAction::WheelDown
+                        : (e.wheel.x > 0) ? MouseAction::WheelRight
+                        : MouseAction::WheelLeft;
+                    if (hasAction(input.zoomIn, act)) {
+                        zoom = std::clamp(zoom * input.zoomStep, input.zoomMin, input.zoomMax);
+                    } else if (hasAction(input.zoomOut, act)) {
+                        zoom = std::clamp(zoom / input.zoomStep, input.zoomMin, input.zoomMax);
+                    }
                     break;
+                }
+                case SDL_MOUSEBUTTONDOWN: {
+                    const MouseAction act = buttonToAction(e.button.button);
+                    if (act != MouseAction::None) {
+                        if (hasAction(input.zoomIn, act)) {
+                            zoom = std::clamp(zoom * input.zoomStep, input.zoomMin, input.zoomMax);
+                        } else if (hasAction(input.zoomOut, act)) {
+                            zoom = std::clamp(zoom / input.zoomStep, input.zoomMin, input.zoomMax);
+                        }
+                    }
+                    break;
+                }
                 default:
                     break;
             }
