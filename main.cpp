@@ -12,8 +12,15 @@
 // All input bindings (pause/quit keys, zoom wheel/buttons, zoom parameters)
 // are configurable via config.ini next to the executable; a default file is
 // created there on first run.
+//
+// On-screen text (planet/moon name labels, a small HUD, the PAUSED overlay)
+// is rendered with the Inconsolata font via SDL2_ttf. A copy of the font is
+// bundled next to the executable (see the Makefile); the app looks there
+// first, then in common system font directories. If no font can be read, the
+// sim simply runs without any on-screen text.
 
 #include <SDL2/SDL.h>
+#include <SDL2/SDL_ttf.h>
 
 #include <lua.hpp>
 
@@ -23,6 +30,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -35,8 +43,10 @@
 #include <windows.h>  // GetModuleFileNameA (locate the executable)
 #elif defined(__APPLE__)
 #include <mach-o/dyld.h>  // _NSGetExecutablePath (locate the executable)
+#include <dirent.h>       // opendir/readdir (locate a font file)
 #else
 #include <unistd.h>  // readlink("/proc/self/exe") (locate the executable)
+#include <dirent.h>  // opendir/readdir (locate a font file)
 #endif
 
 namespace {
@@ -763,6 +773,201 @@ MouseAction buttonToAction(Uint8 button) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// On-screen text (optional)
+//
+// Name labels, a small HUD and the PAUSED overlay, rendered with the
+// Inconsolata font via SDL2_ttf. If no font file can be read, gFont stays
+// null and every text call below is skipped, so the sim runs text-free.
+// ---------------------------------------------------------------------------
+
+TTF_Font* gFont = nullptr;
+bool gTtfInited = false;
+int gFontPx = 16;  // current font pixel size (this SDL_ttf has no getter)
+
+bool fileExists(const std::string& path) {
+    std::ifstream f(path);
+    return f.good();
+}
+
+// Candidate locations for the Inconsolata font file, in search order: the
+// copy bundled next to the executable first (see the Makefile), then common
+// system locations, then (on POSIX) any Inconsolata file in the standard
+// font directories.
+std::vector<std::string> fontCandidates(const std::string& exeDir) {
+    std::vector<std::string> v;
+    const char* exeNames[] = {
+        "Inconsolata.otf",
+        "Inconsolata.ttf",
+        "Inconsolata-Regular.otf",
+        "Inconsolata-Regular.ttf",
+    };
+    for (const char* n : exeNames) v.push_back(exeDir + "/" + n);
+
+    const char* sysPaths[] = {
+        "/usr/share/fonts/truetype/inconsolata/Inconsolata.otf",
+        "/usr/share/fonts/truetype/inconsolata/Inconsolata-Regular.ttf",
+        "/usr/share/fonts/truetype/inconsolata/Inconsolata-Regular.otf",
+        "/usr/share/fonts/opentype/inconsolata/Inconsolata-Regular.otf",
+        "/usr/local/share/fonts/truetype/inconsolata/Inconsolata-Regular.otf",
+        "/usr/local/share/fonts/Inconsolata-Regular.otf",
+    };
+    for (const char* p : sysPaths) v.push_back(p);
+
+    if (const char* home = std::getenv("HOME")) {
+        v.push_back(std::string(home) + "/.local/share/fonts/Inconsolata-Regular.otf");
+        v.push_back(std::string(home) + "/.fonts/Inconsolata.otf");
+    }
+
+#if !defined(_WIN32)
+    const char* dirs[] = {
+        "/usr/share/fonts/truetype/inconsolata",
+        "/usr/share/fonts/opentype/inconsolata",
+    };
+    for (const char* d : dirs) {
+        DIR* dp = ::opendir(d);
+        if (dp == nullptr) continue;
+        while (struct dirent* e = ::readdir(dp)) {
+            const std::string name = e->d_name;
+            if (name == "." || name == "..") continue;
+            std::string lower = name;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lower.find("inconsolata") != std::string::npos) {
+                v.push_back(std::string(d) + "/" + name);
+            }
+        }
+        ::closedir(dp);
+    }
+#endif
+    return v;
+}
+
+// Initializes SDL_ttf and opens the first Inconsolata font that loads.
+void initFont(const std::string& exeDir) {
+    if (TTF_Init() != 0) {
+        SDL_Log("SDL_ttf init failed: %s — on-screen text disabled", SDL_GetError());
+        return;
+    }
+    gTtfInited = true;
+    for (const auto& path : fontCandidates(exeDir)) {
+        if (!fileExists(path)) continue;
+        gFont = TTF_OpenFont(path.c_str(), 16);
+        if (gFont != nullptr) {
+            SDL_Log("Font: %s", path.c_str());
+            return;
+        }
+    }
+    SDL_Log("No readable Inconsolata font found — on-screen text disabled");
+}
+
+// Pixel size of the font, tracking the window size and zoom so the text
+// scales with everything else on screen.
+int fontPixelSize(int h, double zoom) {
+    return std::clamp(static_cast<int>(std::lround(15.0 * h / 1080.0 * zoom)), 9, 48);
+}
+
+// Renders `text` to a TTF surface, uploads it as a texture and copies it to
+// the renderer with its top-left corner at (x, y). Both the texture and the
+// surface are always released before returning.
+bool blitTextAt(SDL_Renderer* ren, const char* text, int x, int y, SDL_Color color) {
+    if (gFont == nullptr) return false;
+    SDL_Surface* surf = TTF_RenderText_Blended(gFont, text, color);
+    if (surf == nullptr) {
+        SDL_Log("TTF render failed: %s", TTF_GetError());
+        return false;
+    }
+    bool ok = false;
+    if (SDL_Texture* tex = SDL_CreateTextureFromSurface(ren, surf)) {
+        const SDL_Rect dst{x, y, surf->w, surf->h};
+        ok = SDL_RenderCopy(ren, tex, nullptr, &dst) == 0;
+        SDL_DestroyTexture(tex);
+    }
+    SDL_FreeSurface(surf);
+    return ok;
+}
+
+// Same as blitTextAt, but centered on (cx, cy).
+bool blitTextCentered(SDL_Renderer* ren, const char* text, int cx, int cy,
+                      SDL_Color color) {
+    if (gFont == nullptr) return false;
+    SDL_Surface* surf = TTF_RenderText_Blended(gFont, text, color);
+    if (surf == nullptr) {
+        SDL_Log("TTF render failed: %s", TTF_GetError());
+        return false;
+    }
+    bool ok = false;
+    if (SDL_Texture* tex = SDL_CreateTextureFromSurface(ren, surf)) {
+        const SDL_Rect dst{cx - surf->w / 2, cy - surf->h / 2, surf->w, surf->h};
+        ok = SDL_RenderCopy(ren, tex, nullptr, &dst) == 0;
+        SDL_DestroyTexture(tex);
+    }
+    SDL_FreeSurface(surf);
+    return ok;
+}
+
+// Name label above a body.
+void drawLabel(SDL_Renderer* ren, const std::string& name, double cx, double cy,
+               SDL_Color color) {
+    blitTextCentered(ren, name.c_str(), static_cast<int>(cx), static_cast<int>(cy), color);
+}
+
+// "pause: space   quit: escape, q   zoom: wheel_up / wheel_down"
+std::string hudBindings(const InputConfig& cfg) {
+    auto keyNames = [](const std::vector<SDL_Scancode>& v) {
+        std::string s;
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            if (i) s += ", ";
+            s += scancodeName(v[i]);
+        }
+        return s;
+    };
+    auto actNames = [](const std::vector<MouseAction>& v) {
+        std::string s;
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            if (i) s += ", ";
+            s += actionName(v[i]);
+        }
+        return s;
+    };
+    return "pause: " + keyNames(cfg.pauseKeys) +
+           "   quit: " + keyNames(cfg.quitKeys) +
+           "   zoom: " + actNames(cfg.zoomIn) + " / " + actNames(cfg.zoomOut);
+}
+
+// Two left-aligned lines in the bottom-left corner.
+void drawHud(SDL_Renderer* ren, int h, const std::string& summary,
+             const std::string& bindings, double zoom) {
+    const int fp = fontPixelSize(h, 1);
+    const SDL_Color fg{195, 205, 230, 215};
+    blitTextAt(ren, summary.c_str(), 14, h - fp - 14, fg);
+    blitTextAt(ren, bindings.c_str(), 14, h - 2 * fp - 18, fg);
+}
+
+// "PAUSED" in a dark box, a bit below the middle of the screen.
+void drawPausedOverlay(SDL_Renderer* ren, int w, int h) {
+    const int big = std::clamp(static_cast<int>(std::lround(36.0 * h / 1080.0)), 22, 80);
+    const int prev = gFontPx;
+    TTF_SetFontSize(gFont, big);
+
+    int tw = 0;
+    int th = 0;
+    TTF_SizeText(gFont, "PAUSED", &tw, &th);
+    const int padX = 22;
+    const int padY = 12;
+    const int boxW = tw + 2 * padX;
+    const int boxH = th + 2 * padY;
+    const int boxX = w / 2 - boxW / 2;
+    const int boxY = h / 2 + static_cast<int>(90.0 * h / 1080.0) - boxH / 2;
+
+    SDL_SetRenderDrawColor(ren, 10, 13, 26, 255);
+    const SDL_Rect box{boxX, boxY, boxW, boxH};
+    SDL_RenderFillRect(ren, &box);
+    blitTextCentered(ren, "PAUSED", w / 2, boxY + boxH / 2, SDL_Color{255, 228, 130, 255});
+    TTF_SetFontSize(gFont, prev);
+    gFontPx = prev;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -835,6 +1040,10 @@ int main(int argc, char* argv[]) {
         applyInputConfig(ini, input);
     }
     SDL_Log("Input config (%s): %s", configPath.c_str(), describeInputConfig(input).c_str());
+
+    // On-screen text (labels / HUD / pause overlay): load the Inconsolata
+    // font. If no font can be read the sim runs without any text.
+    initFont(executableDir());
 
     std::vector<Star> stars;
     int starW = 0;
@@ -993,9 +1202,55 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // On-screen text: keep the font's pixel size in step with the window
+        // size and zoom, then draw the name labels, the HUD and (if paused)
+        // the overlay. All of it is skipped when no font was loaded.
+        if (gFont != nullptr) {
+            const int want = fontPixelSize(h, zoom);
+            if (gFontPx != want) {
+                TTF_SetFontSize(gFont, want);
+                gFontPx = want;
+            }
+        }
+
+        if (gFont != nullptr) {
+            const SDL_Color planetFg{235, 240, 252, 235};
+            const SDL_Color moonFg{185, 196, 222, 205};
+            for (const auto& p : planets) {
+                const double px = cx + p.orbitRadius * display_scale * std::cos(p.theta);
+                const double py = cy + p.orbitRadius * display_scale * std::sin(p.theta);
+                const double above = p.bodyRadius * display_scale + 10.0 * display_scale;
+                drawLabel(ren, p.name, px, py - above, planetFg);
+                for (const auto& m : p.moons) {
+                    double ox = 0.0;
+                    double oy = 0.0;
+                    moonOffset(m, ox, oy);
+                    const double mabove = m.bodyRadius * display_scale + 8.0 * display_scale;
+                    drawLabel(ren, m.name, px + ox, py + oy - mabove, moonFg);
+                }
+            }
+        }
+
+        if (gFont != nullptr) {
+            const std::string hudSummary = "solar-sim  ·  " + std::to_string(planets.size()) +
+                " planets  ·  avg period " + fmtNum(avgPeriod) + " s  ·  zoom " +
+                std::to_string(static_cast<int>(std::lround(zoom * 100.0))) + "%";
+            drawHud(ren, h, hudSummary, hudBindings(input), 1);
+        }
+
+        if (paused && gFont != nullptr) {
+            drawPausedOverlay(ren, w, h);
+        }
+
         SDL_RenderPresent(ren);
         SDL_Delay(4);  // avoid a busy loop when vsync is unavailable
     }
+
+    if (gFont != nullptr) {
+        TTF_CloseFont(gFont);
+        gFont = nullptr;
+    }
+    if (gTtfInited) TTF_Quit();
 
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(window);

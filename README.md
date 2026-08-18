@@ -4,6 +4,8 @@ A 2D solar system simulation (C++ / SDL2 + embedded Lua) with five fictional
 planets orbiting a locked, central sun. Each body is a circle with a fading
 motion trail, and all rendering scales with the window size. Orbital periods
 are 10/20/30/40/50 s, so the average planet completes an orbit in 30 s.
+Bodies carry on-screen name labels, a HUD reports the config and current
+zoom, and pausing shows an overlay — all rendered with the Inconsolata font.
 
 ## Planet data (Lua)
 
@@ -57,12 +59,17 @@ A different script can be passed as the first argument: `./build/solar-sim my_pl
 
 ## Build & run
 
-Requires g++, SDL2 and Lua development packages (`libsdl2-dev`, `liblua5.4-dev`).
+Requires g++, SDL2, SDL2_ttf and Lua development packages
+(`libsdl2-dev`, `libsdl2-ttf-dev`, `liblua5.4-dev`).
 
 ```sh
 make          # builds build/solar-sim and copies planets.lua into build/
 make run      # or: ./build/solar-sim
 ```
+
+`make` also looks for an Inconsolata font on the system (`fonts-inconsolata`)
+and bundles it into `build/` for the on-screen text; without one, the sim
+still runs, just without any text.
 
 ## Input configuration
 
@@ -104,4 +111,14 @@ max  = 4.0
 - `step` is the zoom factor applied per step; `min`/`max` clamp the total zoom.
 - Unknown keys/actions or malformed entries are reported in the log and the
   built-in default for that entry is used.
+
+## On-screen text
+
+Planet/moon name labels, a HUD (planet count, average period, zoom, active
+bindings) and the pause overlay are drawn with SDL2_ttf using the
+Inconsolata font. Font lookup order at run time: the directory of the
+executable (where `make` bundles it), then `~/.local/share/fonts`,
+`~/.fonts`, and the usual system font directories. The font's pixel size
+tracks the window height and zoom, so the text stays proportional when the
+window is resized. If no font can be found, text is silently disabled.
 
