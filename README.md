@@ -1,4 +1,7 @@
 # solar-sim-ai
+Fully vibe-coded solar system simulation designed by a locally-hosted Qwen-3.8-27B instance managed by OpenCode. Development is ongoing due to relative lack of locally available compute.
+
+Human-generated text ends here.
 
 A 2D solar system simulation (C++ / SDL2 + embedded Lua) with five fictional
 planets orbiting a locked, central sun. Each body is a circle with a fading
